@@ -1,0 +1,313 @@
+name: build-apk
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: create project
+        run: |
+          mkdir -p app/src/main/java/com/munabbihi
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.munabbihi'
+            compileSdk 35
+            defaultConfig { applicationId 'com.munabbihi'; minSdk 26; targetSdk 35; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+          <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+          <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+          <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+          <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+          <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
+          <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+          <uses-permission android:name="android.permission.WAKE_LOCK"/>
+          <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+          <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
+          <application android:label="منبّهي" android:icon="@android:drawable/ic_lock_idle_alarm" android:supportsRtl="true" android:theme="@android:style/Theme.Material.NoActionBar">
+           <activity android:name=".Main" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
+           <activity android:name=".Ring" android:showWhenLocked="true" android:turnScreenOn="true"/>
+           <receiver android:name=".Alarm"/>
+           <receiver android:name=".Boot" android:exported="true"><intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/><action android:name="android.intent.action.MY_PACKAGE_REPLACED"/></intent-filter></receiver>
+           <service android:name=".Player" android:foregroundServiceType="mediaPlayback"/>
+          </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/munabbihi/Store.java <<'EOF'
+          package com.munabbihi;
+          import android.app.*;
+          import android.content.*;
+          import java.util.Calendar;
+          import org.json.*;
+          class Store {
+            static JSONArray load(Context c) {
+              try { return new JSONArray(c.getSharedPreferences("a", 0).getString("list", "[]")); }
+              catch (JSONException e) { return new JSONArray(); }
+            }
+            static void save(Context c, JSONArray a) { c.getSharedPreferences("a", 0).edit().putString("list", a.toString()).apply(); }
+            static JSONObject find(JSONArray a, int id) {
+              for (int i = 0; i < a.length(); i++) if (a.optJSONObject(i).optInt("id") == id) return a.optJSONObject(i);
+              return null;
+            }
+            static PendingIntent pending(Context c, int code, int id) {
+              Intent i = new Intent(c, Alarm.class).putExtra("id", id).putExtra("snooze", code != id);
+              return PendingIntent.getBroadcast(c, code, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            }
+            static void at(Context c, long time, int code, int id) {
+              PendingIntent open = PendingIntent.getActivity(c, 0, new Intent(c, Main.class), PendingIntent.FLAG_IMMUTABLE);
+              c.getSystemService(AlarmManager.class).setAlarmClock(new AlarmManager.AlarmClockInfo(time, open), pending(c, code, id));
+            }
+            static void schedule(Context c, JSONObject o) {
+              int id = o.optInt("id"), days = o.optInt("days");
+              c.getSystemService(AlarmManager.class).cancel(pending(c, id, id));
+              if (!o.optBoolean("on")) return;
+              for (int d = 0; d <= 7; d++) {
+                Calendar t = Calendar.getInstance();
+                t.add(Calendar.DATE, d);
+                t.set(Calendar.HOUR_OF_DAY, o.optInt("h"));
+                t.set(Calendar.MINUTE, o.optInt("m"));
+                t.set(Calendar.SECOND, 0);
+                boolean dayOk = days == 0 || (days & (1 << (t.get(Calendar.DAY_OF_WEEK) - 1))) != 0;
+                if (dayOk && t.getTimeInMillis() > System.currentTimeMillis()) { at(c, t.getTimeInMillis(), id, id); return; }
+              }
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/munabbihi/Alarm.java <<'EOF'
+          package com.munabbihi;
+          import android.content.*;
+          import org.json.*;
+          public class Alarm extends BroadcastReceiver {
+            public void onReceive(Context c, Intent i) {
+              JSONArray a = Store.load(c);
+              JSONObject o = Store.find(a, i.getIntExtra("id", 0));
+              if (o == null) return;
+              c.startForegroundService(new Intent(c, Player.class).putExtra("id", o.optInt("id"))
+                  .putExtra("name", o.optString("name")).putExtra("sound", o.optString("sound")));
+              if (i.getBooleanExtra("snooze", false)) return;
+              if (o.optInt("days") == 0) { try { o.put("on", false); } catch (JSONException e) {} Store.save(c, a); }
+              else Store.schedule(c, o);
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/munabbihi/Boot.java <<'EOF'
+          package com.munabbihi;
+          import android.content.*;
+          import org.json.JSONArray;
+          public class Boot extends BroadcastReceiver {
+            public void onReceive(Context c, Intent i) {
+              JSONArray a = Store.load(c);
+              for (int k = 0; k < a.length(); k++) Store.schedule(c, a.optJSONObject(k));
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/munabbihi/Player.java <<'EOF'
+          package com.munabbihi;
+          import android.app.*;
+          import android.content.*;
+          import android.media.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.speech.tts.TextToSpeech;
+          import java.util.*;
+          public class Player extends Service {
+            MediaPlayer mp; TextToSpeech tts;
+            public IBinder onBind(Intent i) { return null; }
+            public int onStartCommand(Intent i, int flags, int startId) {
+              if (i == null || "stop".equals(i.getAction())) { stopSelf(); return START_NOT_STICKY; }
+              release();
+              String name = i.getStringExtra("name"), sound = i.getStringExtra("sound");
+              NotificationManager nm = getSystemService(NotificationManager.class);
+              NotificationChannel ch = new NotificationChannel("ring", "المنبّه", NotificationManager.IMPORTANCE_HIGH);
+              ch.setSound(null, null);
+              nm.createNotificationChannel(ch);
+              PendingIntent screen = PendingIntent.getActivity(this, 1, new Intent(this, Ring.class).putExtra("id", i.getIntExtra("id", 0)).putExtra("name", name),
+                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              startForeground(1, new Notification.Builder(this, "ring").setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                  .setContentTitle("منبّهي").setContentText(name).setCategory(Notification.CATEGORY_ALARM)
+                  .setContentIntent(screen).setFullScreenIntent(screen, true).setOngoing(true).build());
+              AudioAttributes attr = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build();
+              Uri def = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+              if (!play(sound == null || sound.isEmpty() ? def : Uri.parse(sound), attr)) play(def, attr);
+              tts = new TextToSpeech(this, status -> {
+                if (status != TextToSpeech.SUCCESS || tts == null) return;
+                tts.setLanguage(new Locale("ar"));
+                tts.setAudioAttributes(attr);
+                Calendar t = Calendar.getInstance();
+                int h = t.get(Calendar.HOUR);
+                if (mp != null) mp.setVolume(0.2f, 0.2f);
+                tts.speak("الساعة " + (h == 0 ? 12 : h) + " و " + t.get(Calendar.MINUTE) + " دقيقة. " + name, TextToSpeech.QUEUE_FLUSH, null, "t");
+                new Handler(Looper.getMainLooper()).postDelayed(() -> { if (mp != null) mp.setVolume(1f, 1f); }, 7000);
+              });
+              return START_NOT_STICKY;
+            }
+            boolean play(Uri u, AudioAttributes attr) {
+              try {
+                mp = new MediaPlayer();
+                mp.setAudioAttributes(attr);
+                mp.setDataSource(this, u);
+                mp.setLooping(true);
+                mp.prepare();
+                mp.start();
+                return true;
+              } catch (Exception e) { return false; }
+            }
+            void release() {
+              if (mp != null) { mp.release(); mp = null; }
+              if (tts != null) { tts.shutdown(); tts = null; }
+            }
+            public void onDestroy() { release(); }
+          }
+          EOF
+          cat > app/src/main/java/com/munabbihi/Ring.java <<'EOF'
+          package com.munabbihi;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.widget.*;
+          public class Ring extends Activity {
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout v = new LinearLayout(this);
+              v.setOrientation(LinearLayout.VERTICAL);
+              v.setGravity(17);
+              v.setBackgroundColor(0xFF2E1065);
+              TextView t = new TextView(this);
+              t.setText("⏰ " + getIntent().getStringExtra("name"));
+              t.setTextSize(36);
+              t.setGravity(17);
+              v.addView(t);
+              Button stop = new Button(this), later = new Button(this);
+              stop.setText("إيقاف");
+              later.setText("غفوة 5 دقائق");
+              stop.setOnClickListener(x -> done());
+              later.setOnClickListener(x -> {
+                int id = getIntent().getIntExtra("id", 0);
+                Store.at(this, System.currentTimeMillis() + 300000, id + 100000, id);
+                done();
+              });
+              v.addView(stop, -1, 220);
+              v.addView(later, -1, 180);
+              setContentView(v);
+            }
+            void done() { stopService(new Intent(this, Player.class)); finish(); }
+          }
+          EOF
+          cat > app/src/main/java/com/munabbihi/Main.java <<'EOF'
+          package com.munabbihi;
+          import android.app.*;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.*;
+          import android.view.View;
+          import android.widget.*;
+          import org.json.*;
+          public class Main extends Activity {
+            String sound = "";
+            LinearLayout list;
+            Button pick;
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+              LinearLayout v = new LinearLayout(this);
+              v.setOrientation(LinearLayout.VERTICAL);
+              v.setPadding(40, 80, 40, 80);
+              v.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+              v.setBackgroundColor(0xFF0B0620);
+              TimePicker time = new TimePicker(this);
+              time.setIs24HourView(false);
+              EditText name = new EditText(this);
+              name.setHint("اسم المنبّه");
+              v.addView(time);
+              v.addView(name);
+              String[] dn = {"الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"};
+              CheckBox[] box = new CheckBox[7];
+              for (int i = 0; i < 7; i++) { box[i] = new CheckBox(this); box[i].setText(dn[i]); v.addView(box[i]); }
+              pick = new Button(this);
+              pick.setText("اختر صوت من الهاتف");
+              pick.setOnClickListener(x -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                  .addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*"), 2));
+              v.addView(pick);
+              Button add = new Button(this);
+              add.setText("حفظ المنبّه");
+              add.setOnClickListener(x -> {
+                try {
+                  int days = 0;
+                  for (int i = 0; i < 7; i++) if (box[i].isChecked()) days |= 1 << i;
+                  JSONObject o = new JSONObject().put("id", (int) (System.currentTimeMillis() % 1000000000L / 1000))
+                      .put("h", time.getHour()).put("m", time.getMinute()).put("name", name.getText().toString())
+                      .put("days", days).put("sound", sound).put("on", true);
+                  JSONArray a = Store.load(this).put(o);
+                  Store.save(this, a);
+                  Store.schedule(this, o);
+                  show();
+                  Toast.makeText(this, "تم الحفظ", Toast.LENGTH_SHORT).show();
+                } catch (JSONException e) {}
+              });
+              v.addView(add);
+              list = new LinearLayout(this);
+              list.setOrientation(LinearLayout.VERTICAL);
+              v.addView(list);
+              ScrollView s = new ScrollView(this);
+              s.addView(v);
+              setContentView(s);
+            }
+            protected void onResume() { super.onResume(); show(); }
+            protected void onActivityResult(int req, int res, Intent data) {
+              if (req != 2 || res != RESULT_OK || data == null) return;
+              Uri u = data.getData();
+              getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+              sound = u.toString();
+              pick.setText("تم اختيار الصوت ✓");
+            }
+            void show() {
+              list.removeAllViews();
+              JSONArray a = Store.load(this);
+              for (int i = 0; i < a.length(); i++) {
+                final int index = i;
+                JSONObject o = a.optJSONObject(i);
+                Button row = new Button(this);
+                int h = o.optInt("h");
+                row.setText(String.format("%d:%02d %s  %s  (%s)", h % 12 == 0 ? 12 : h % 12, o.optInt("m"), h < 12 ? "ص" : "م",
+                    o.optString("name"), o.optBoolean("on") ? "مفعّل" : "معطّل"));
+                row.setOnClickListener(x -> new AlertDialog.Builder(this)
+                    .setPositiveButton(o.optBoolean("on") ? "تعطيل" : "تفعيل", (d, w) -> {
+                      try { o.put("on", !o.optBoolean("on")); } catch (JSONException e) {}
+                      Store.save(this, a);
+                      Store.schedule(this, o);
+                      show();
+                    })
+                    .setNegativeButton("حذف", (d, w) -> {
+                      try { o.put("on", false); } catch (JSONException e) {}
+                      Store.schedule(this, o);
+                      a.remove(index);
+                      Store.save(this, a);
+                      show();
+                    }).show());
+                list.addView(row);
+              }
+            }
+          }
+          EOF
+      - name: build
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: munabbihi-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
